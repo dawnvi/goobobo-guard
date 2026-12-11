@@ -1,0 +1,18 @@
+{
+  "family-share-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ~/.gfs-agent/gfs-agent.mjs hook-pre",
+        "timeout": 8
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ~/.gfs-agent/gfs-agent.mjs hook-stop",
+        "timeout": 8
+      }
+    ]
+  }
+}

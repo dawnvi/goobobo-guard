@@ -1,0 +1,6 @@
+{
+  "name": "family-share-guard",
+  "displayName": "FamilyShare Guard",
+  "version": "1.1.0",
+  "description": "Zero-privacy Antigravity family quota guard. Reports strictly numeric token deltas and enforces member-approved ALLOW/BLOCK state."
+}
