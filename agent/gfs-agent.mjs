@@ -1,34 +1,37 @@
 #!/usr/bin/env node
 /**
- * gfs-agent.mjs — 开源零隐私 & 绝对零远控本机额度伴侣 (v1.1.0)
+ * gfs-agent.mjs — 开源零隐私 & 绝对零远控本机额度伴侣 (v1.2.0)
  *
- * 【六大安全铁律（架构级不可绕过）】
+ * 【七大安全与架构铁律】
  * 1. 无任何命令执行：绝不引入 child_process / vm，绝不使用 eval / new Function / 动态 import。
  * 2. 无远程控制指令：服务端响应仅解析白名单内的纯枚举 action ("ALLOW" | "BLOCK") 与纯数字字段，
  *    其余一切字段全部丢弃；绝不打开服务端下发的任何 URL 或执行任何命令。
  * 3. 无静默自动更新：绝不自动从服务端拉取脚本覆盖自身；升级仅限人工核对 SHA-256 后手动替换。
  * 4. 绝不读取/上传聊天内容：hook-stop 仅读取 transcript 文件字节大小 (statSync.size) 增量折算纯数字 Token，
- *    绝不读取文件正文；本地代理仅做 127.0.0.1 纯 TLS/CONNECT 透传，不安装系统根证书。
- * 5. 正常关机/关反重力零误报：支持 --antigravity-idle 上报待机状态；收到 SIGINT/SIGTERM 退出前
- *    发送 GRACEFUL_SHUTDOWN 信号并保留本地 seq 与 chainHash。
- * 6. 严格本地绑定：本地状态仅存 ~/.gfs-agent/ (0600)，本地服务仅监听 127.0.0.1。
+ *    绝不读取文件正文。
+ * 5. 自动账号识别且邮箱不出本机：通过本机 Antigravity LanguageServer GetUserStatus 自动获取当前登录邮箱，
+ *    仅在本地计算不可逆 account_uid = SHA256("gfs-account:" + email) 后上报认领车位，明文邮箱永不上传。
+ * 6. 多端协同无冲突：同一 Google 账号在本机与远程 SSH 机器各自拥有独立 device_id + HMAC 密钥 + seq 链，
+ *    额度自动合并至同一家庭组车位。
+ * 7. 正常关机/关反重力零误报：无监听端口常驻守护，仅出站心跳并在 SIGINT/SIGTERM 时上报 GRACEFUL_SHUTDOWN。
  */
 import http from "node:http";
 import https from "node:https";
-import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const AGENT_VERSION = "1.1.0";
+const AGENT_VERSION = "1.2.0";
+const DEFAULT_SERVER_URL = "http://127.0.0.1:9400";
 const STATE_DIR = path.join(os.homedir(), ".gfs-agent");
 const STATE_FILE = path.join(STATE_DIR, "state.json");
+const CONFIG_FILE = path.join(STATE_DIR, "config.json");
 const OFFSETS_FILE = path.join(STATE_DIR, "offsets.json");
+const MACHINE_ID_FILE = path.join(STATE_DIR, "machine_id");
 const PLUGIN_HOOKS_FILE = path.join(os.homedir(), ".gemini", "config", "plugins", "family-share-guard", "hooks.json");
 
 const NONCE_RE = /^[a-zA-Z0-9_-]{16,64}$/;
-const PAIR_CODE_RE = /^GFS-[0-9A-F]{8}$/;
 const SERVER_URL_RE = /^https?:\/\/[a-zA-Z0-9.:-]+$/;
 
 const MODEL_WEIGHTS = {
@@ -38,20 +41,16 @@ const MODEL_WEIGHTS = {
   "claude-opus": 2.0,
 };
 
-const HARDCODED_BLOCKED_TEXT = [
-  "HTTP/1.1 429 Too Many Requests",
-  "Content-Type: text/plain; charset=utf-8",
-  "Connection: close",
-  "",
-  "[FamilyShare Guard] 本周期反重力额度已超标且车头已启用「超额切断」策略，当前请求已被本机守护拦截。请前往家庭组控制台「我的车位」页面申请临时扩容。",
-].join("\r\n");
-
 function parseArgs(argv) {
   const cmd = argv[2] || "status";
   const opts = {};
+  const positional = [];
   for (let i = 3; i < argv.length; i++) {
     const k = argv[i];
-    if (!k.startsWith("--")) continue;
+    if (!k.startsWith("--")) {
+      positional.push(k);
+      continue;
+    }
     const key = k.slice(2);
     const next = argv[i + 1];
     if (!next || next.startsWith("--")) {
@@ -61,7 +60,7 @@ function parseArgs(argv) {
       i++;
     }
   }
-  return { cmd, opts };
+  return { cmd, opts, positional };
 }
 
 function getStatePath(opts) {
@@ -70,37 +69,86 @@ function getStatePath(opts) {
     : STATE_FILE;
 }
 
+function getConfigPath(stateFile) {
+  return stateFile === STATE_FILE ? CONFIG_FILE : path.join(path.dirname(stateFile), "config.json");
+}
+
 function getOffsetsPath(stateFile) {
   return stateFile === STATE_FILE ? OFFSETS_FILE : path.join(path.dirname(stateFile), "offsets.json");
 }
 
+function getMachineIdPath(stateFile) {
+  return stateFile === STATE_FILE ? MACHINE_ID_FILE : path.join(path.dirname(stateFile), "machine_id");
+}
+
 function isPluginIntact() {
-  return fs.existsSync(PLUGIN_HOOKS_FILE);
+  const overridePath = process.env.GFS_PLUGIN_HOOKS ? path.resolve(process.env.GFS_PLUGIN_HOOKS) : "";
+  return fs.existsSync(overridePath || PLUGIN_HOOKS_FILE);
+}
+
+function ensurePrivateDir(dirPath) {
+  if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+}
+
+function loadConfig(stateFile) {
+  try {
+    const cfgPath = getConfigPath(stateFile);
+    if (!fs.existsSync(cfgPath)) return { serverUrl: "" };
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    return { serverUrl: normalizeServerUrl(raw.serverUrl || "") };
+  } catch {
+    return { serverUrl: "" };
+  }
+}
+
+function saveConfig(stateFile, cfg) {
+  const cfgPath = getConfigPath(stateFile);
+  ensurePrivateDir(path.dirname(cfgPath));
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+}
+
+function normalizeServerUrl(url) {
+  const clean = String(url || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  return SERVER_URL_RE.test(clean) ? clean : "";
+}
+
+function resolveServerUrl(opts, stateFile, state) {
+  const fromOpt = normalizeServerUrl(opts?.server);
+  if (fromOpt) return fromOpt;
+  const fromEnv = normalizeServerUrl(process.env.GFS_SERVER_URL);
+  if (fromEnv) return fromEnv;
+  const fromCfg = loadConfig(stateFile).serverUrl;
+  if (fromCfg) return fromCfg;
+  return normalizeServerUrl(state?.serverUrl) || DEFAULT_SERVER_URL;
 }
 
 function loadState(filePath) {
   if (!fs.existsSync(filePath)) return null;
-  const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-  return {
-    serverUrl: String(raw.serverUrl || ""),
-    deviceId: String(raw.deviceId || ""),
-    deviceSecret: String(raw.deviceSecret || ""),
-    memberId: Number(raw.memberId || 0),
-    seq: Number(raw.seq || 0),
-    chainHash: String(raw.chainHash || "GENESIS"),
-    nextNonce: typeof raw.nextNonce === "string" ? raw.nextNonce : "",
-    action: raw.action === "BLOCK" ? "BLOCK" : "ALLOW",
-    quotaPercent: Number(raw.quotaPercent || 0),
-    remainingTokens: Number(raw.remainingTokens || 0),
-    heartbeatSec: Math.max(15, Math.min(300, Number(raw.heartbeatSec || 30))),
-    proxyPort: Math.max(1024, Math.min(65535, Number(raw.proxyPort || 18900))),
-    lastSyncMs: Number(raw.lastSyncMs || 0),
-  };
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return {
+      serverUrl: String(raw.serverUrl || ""),
+      accountUid: String(raw.accountUid || ""),
+      deviceId: String(raw.deviceId || ""),
+      deviceSecret: String(raw.deviceSecret || ""),
+      memberId: Number(raw.memberId || 0),
+      seq: Number(raw.seq || 0),
+      chainHash: String(raw.chainHash || "GENESIS"),
+      nextNonce: typeof raw.nextNonce === "string" ? raw.nextNonce : "",
+      action: raw.action === "BLOCK" ? "BLOCK" : "ALLOW",
+      quotaPercent: Number(raw.quotaPercent || 0),
+      remainingTokens: Number(raw.remainingTokens || 0),
+      heartbeatSec: Math.max(15, Math.min(300, Number(raw.heartbeatSec || 30))),
+      lastSyncMs: Number(raw.lastSyncMs || 0),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function saveState(filePath, state) {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensurePrivateDir(path.dirname(filePath));
   fs.writeFileSync(filePath, JSON.stringify(state, null, 2), { mode: 0o600 });
 }
 
@@ -114,8 +162,7 @@ function loadOffsets(filePath) {
 }
 
 function saveOffsets(filePath, offsets) {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensurePrivateDir(path.dirname(filePath));
   fs.writeFileSync(filePath, JSON.stringify(offsets, null, 2), { mode: 0o600 });
 }
 
@@ -140,6 +187,46 @@ function parseSafeServerPolicy(raw) {
 
 function sha256(str) {
   return crypto.createHash("sha256").update(str, "utf8").digest("hex");
+}
+
+function computeAccountUid(email) {
+  return sha256(`gfs-account:${String(email || "").trim().toLowerCase()}`);
+}
+
+function getOrCreateMachineId(stateFile) {
+  if (stateFile === STATE_FILE) {
+    const agyInstallFile = path.join(os.homedir(), ".gemini", "antigravity", "installation_id");
+    try {
+      if (fs.existsSync(agyInstallFile)) {
+        const val = fs.readFileSync(agyInstallFile, "utf8").trim();
+        if (val.length >= 16) return val;
+      }
+    } catch {
+      // ignore and fall back to ~/.gfs-agent/machine_id
+    }
+  }
+  const midPath = getMachineIdPath(stateFile);
+  try {
+    if (fs.existsSync(midPath)) {
+      const existing = fs.readFileSync(midPath, "utf8").trim();
+      if (existing.length >= 16) return existing;
+    }
+  } catch {
+    // regenerate below
+  }
+  const generated = crypto.randomUUID();
+  ensurePrivateDir(path.dirname(midPath));
+  fs.writeFileSync(midPath, generated, { mode: 0o600 });
+  return generated;
+}
+
+function computeDeviceId(stateFile, accountUid) {
+  const machineId = getOrCreateMachineId(stateFile);
+  return `dev_${sha256(`${machineId}:${accountUid}`).slice(0, 24)}`;
+}
+
+function buildDeviceLabel() {
+  return `${os.hostname()} (${process.platform}/${os.arch()})`.slice(0, 80);
 }
 
 function signPayload(secret, timestamp, nonce, bodyStr) {
@@ -213,27 +300,89 @@ async function signedPost(state, pathname, payload, nonceOverride = "", timeoutM
   );
 }
 
-function isProtectedAiEndpoint(hostHeader) {
-  const h = String(hostHeader || "").toLowerCase();
-  return (
-    h.includes("generativelanguage.googleapis.com") ||
-    h.includes("aiplatform.googleapis.com") ||
-    h.includes("antigravity") ||
-    h.includes("daily-cloudcode-pa.googleapis.com") ||
-    h.includes("cloudcode-pa.googleapis.com")
-  );
+/**
+ * 零隐私本机发现：通过 Antigravity LanguageServer GetUserStatus 获取当前登录 Google 邮箱。
+ * 明文邮箱只驻留本机内存，仅用于计算不可逆 account_uid。
+ */
+async function queryLanguageServerEmail(address, csrfToken) {
+  if (!address || !csrfToken) return "";
+  const baseUrl = address.startsWith("http://") || address.startsWith("https://")
+    ? address
+    : `http://${address}`;
+  try {
+    const data = await postJson(
+      baseUrl,
+      "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+      {},
+      { "x-codeium-csrf-token": csrfToken },
+      2500
+    );
+    const email = String(data?.userStatus?.email || "").trim().toLowerCase();
+    return email.includes("@") ? email : "";
+  } catch {
+    return "";
+  }
 }
 
-async function pairWithServer(serverUrl, pairCode, proxyPort, stateFile) {
-  const deviceId = `dev-${crypto.randomBytes(8).toString("hex")}`;
-  const res = await postJson(serverUrl, "/api/agent/pair", {
-    pair_code: pairCode,
+async function discoverLocalAntigravityEmail() {
+  const envAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const envToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (envAddr && envToken) {
+    const email = await queryLanguageServerEmail(envAddr, envToken);
+    if (email) return email;
+  }
+
+  const daemonDirs = [
+    process.env.ANTIGRAVITY_DAEMON_DIR ? path.resolve(process.env.ANTIGRAVITY_DAEMON_DIR) : "",
+    path.join(os.homedir(), ".gemini", "antigravity", "daemon"),
+    path.join(os.homedir(), ".gemini", "antigravity-dev", "daemon"),
+  ].filter(Boolean);
+
+  const lockFiles = [];
+  for (const dir of daemonDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const name of fs.readdirSync(dir)) {
+        if (name.startsWith("ls_") && name.endsWith(".json")) {
+          const full = path.join(dir, name);
+          const stat = fs.statSync(full);
+          lockFiles.push({ full, mtimeMs: stat.mtimeMs });
+        }
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  }
+  lockFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  for (const item of lockFiles) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(item.full, "utf8"));
+      const port = Number(meta.httpPort || 0);
+      const token = String(meta.csrfToken || "");
+      if (port > 0 && token) {
+        const email = await queryLanguageServerEmail(`127.0.0.1:${port}`, token);
+        if (email) return email;
+      }
+    } catch {
+      // skip malformed lockfile
+    }
+  }
+  return "";
+}
+
+async function autoRegisterWithServer(serverUrl, accountUid, stateFile) {
+  const deviceId = computeDeviceId(stateFile, accountUid);
+  const res = await postJson(serverUrl, "/api/agent/auto-register", {
+    account_uid: accountUid,
     device_id: deviceId,
+    device_label: buildDeviceLabel(),
     client_version: AGENT_VERSION,
   });
   const policy = parseSafeServerPolicy(res);
   const state = {
     serverUrl,
+    accountUid,
     deviceId,
     deviceSecret: String(res.device_secret || ""),
     memberId: Number(res.member_id || 0),
@@ -244,24 +393,44 @@ async function pairWithServer(serverUrl, pairCode, proxyPort, stateFile) {
     quotaPercent: policy.quotaPercent,
     remainingTokens: policy.remainingTokens,
     heartbeatSec: policy.heartbeatSec,
-    proxyPort,
     lastSyncMs: Date.now(),
   };
   saveState(stateFile, state);
   return state;
 }
 
-async function cmdInit(opts, stateFile) {
-  const serverUrl = String(opts.server || "").trim().replace(/\/+$/, "");
-  const pairCode = String(opts.code || "").trim();
-  const proxyPort = Math.max(1024, Math.min(65535, Number(opts.port || 18900)));
-  if (!serverUrl || !pairCode) {
-    console.error("Usage: node gfs-agent.mjs init --server <url> --code <pair_code> [--port 18900]");
-    process.exit(1);
+/**
+ * 确保当前本机已基于 Antigravity 当前登录 Google 邮箱完成自动认领与设备注册。
+ * - 若邮箱切换（生成新的 account_uid），自动切换并重新注册到对应家庭组车位。
+ * - 若 Antigravity 暂未启动但本地已有注册态，保留既有状态继续运行。
+ */
+async function ensureAutoRegistered(opts, stateFile) {
+  let state = loadState(stateFile);
+  const serverUrl = resolveServerUrl(opts, stateFile, state);
+  if (!serverUrl) return state;
+
+  const shouldProbeEmail =
+    !state ||
+    !state.deviceId ||
+    !state.deviceSecret ||
+    !state.accountUid ||
+    Date.now() - state.lastSyncMs > 15_000;
+
+  if (!shouldProbeEmail) {
+    return state;
   }
-  const state = await pairWithServer(serverUrl, pairCode, proxyPort, stateFile);
-  console.log(`[gfs-agent] Paired successfully! deviceId=${state.deviceId}, state=${stateFile}`);
-  console.log(`[gfs-agent] Current policy action=${state.action}, quota=${state.quotaPercent}%`);
+
+  const email = await discoverLocalAntigravityEmail();
+  if (!email) {
+    return state;
+  }
+
+  const accountUid = computeAccountUid(email);
+  if (state && state.accountUid === accountUid && state.deviceId && state.deviceSecret && state.serverUrl === serverUrl) {
+    return state;
+  }
+
+  return autoRegisterWithServer(serverUrl, accountUid, stateFile);
 }
 
 async function doHeartbeat(state, stateFile, antigravityActive, timeoutMs = 8000) {
@@ -327,10 +496,40 @@ async function reportNumericUsage(state, stateFile, modelTier, inputTokens, outp
   return policy;
 }
 
+async function cmdSetServer(opts, positional, stateFile) {
+  const url = normalizeServerUrl(opts.server || positional[0]);
+  if (!url) {
+    console.error("Usage: node gfs-agent.mjs set-server <http(s)://host[:port]>");
+    process.exit(1);
+  }
+  saveConfig(stateFile, { serverUrl: url });
+  console.log(`[gfs-agent] Server URL saved to ${getConfigPath(stateFile)}: ${url}`);
+}
+
+async function cmdInit(opts, stateFile) {
+  const serverUrl = resolveServerUrl(opts, stateFile, null);
+  if (!serverUrl) {
+    console.error("Usage: node gfs-agent.mjs init --server <url>");
+    process.exit(1);
+  }
+  saveConfig(stateFile, { serverUrl });
+  const email = await discoverLocalAntigravityEmail();
+  if (!email) {
+    console.log(`[gfs-agent] Config saved (server=${serverUrl}). Antigravity is not running yet; plugin hooks will auto-register once Antigravity starts.`);
+    return;
+  }
+  const accountUid = computeAccountUid(email);
+  const state = await autoRegisterWithServer(serverUrl, accountUid, stateFile);
+  console.log(`[gfs-agent] Auto-registered! deviceId=${state.deviceId}, memberId=${state.memberId}, action=${state.action}`);
+}
+
 async function cmdReport(opts, stateFile) {
-  const state = loadState(stateFile);
-  if (!state) {
-    console.error("[gfs-agent] Not paired yet. Run `init` first.");
+  const state = await ensureAutoRegistered(opts, stateFile).catch((e) => {
+    console.error(`[gfs-agent] Auto-register failed: ${e.message}`);
+    process.exit(1);
+  });
+  if (!state || !state.deviceId) {
+    console.error("[gfs-agent] Not registered yet. Make sure Antigravity is running and server URL is configured.");
     process.exit(1);
   }
   const modelTier = String(opts.model || "gemini-pro-high").trim();
@@ -342,6 +541,7 @@ async function cmdReport(opts, stateFile) {
   console.log(
     JSON.stringify({
       ok: true,
+      device_id: state.deviceId,
       seq: state.seq,
       action: state.action,
       quota_percent: state.quotaPercent,
@@ -366,8 +566,13 @@ function mapModelTier(modelName) {
   return "gemini-pro-high";
 }
 
-async function cmdHookPre(stateFile) {
-  const state = loadState(stateFile);
+async function cmdHookPre(opts, stateFile) {
+  let state = null;
+  try {
+    state = await ensureAutoRegistered(opts, stateFile);
+  } catch {
+    state = loadState(stateFile);
+  }
   if (!state || !state.deviceId) {
     process.stdout.write("{}");
     return;
@@ -394,9 +599,14 @@ async function cmdHookPre(stateFile) {
   process.stdout.write("{}");
 }
 
-async function cmdHookStop(stateFile) {
+async function cmdHookStop(opts, stateFile) {
   const rawInput = readStdinText();
-  const state = loadState(stateFile);
+  let state = null;
+  try {
+    state = await ensureAutoRegistered(opts, stateFile);
+  } catch {
+    state = loadState(stateFile);
+  }
   if (!state || !state.deviceId) {
     process.stdout.write("{}");
     return;
@@ -431,20 +641,12 @@ async function cmdHookStop(stateFile) {
   process.stdout.write("{}");
 }
 
-function sendCorsJson(res, status, data) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
-  });
-  res.end(JSON.stringify(data));
-}
-
 async function cmdRun(opts, stateFile) {
-  let state = loadState(stateFile);
-  const port = Math.max(1024, Math.min(65535, Number(opts.port || state?.proxyPort || 18900)));
   const antigravityActive = !opts["antigravity-idle"];
+  let state = await ensureAutoRegistered(opts, stateFile).catch((e) => {
+    console.error("[gfs-agent] Auto-register waiting:", e.message);
+    return loadState(stateFile);
+  });
 
   if (state && state.deviceId) {
     await doHeartbeat(state, stateFile, antigravityActive).catch((e) => {
@@ -452,94 +654,21 @@ async function cmdRun(opts, stateFile) {
     });
   }
 
-  const proxyServer = http.createServer(async (req, res) => {
-    const reqUrl = String(req.url || "/");
-    const method = String(req.method || "GET").toUpperCase();
-
-    if (method === "OPTIONS") {
-      return sendCorsJson(res, 204, {});
-    }
-
-    if (reqUrl === "/local-status" && method === "GET") {
-      return sendCorsJson(res, 200, {
-        installed: true,
-        version: AGENT_VERSION,
-        paired: Boolean(state?.deviceId),
-        device_id: state?.deviceId || "",
-        member_id: state?.memberId || 0,
-        action: state?.action || "ALLOW",
-        quota_percent: state?.quotaPercent || 0,
-        plugin_intact: isPluginIntact(),
-      });
-    }
-
-    if (reqUrl === "/local-pair" && method === "POST") {
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      try {
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-        const serverUrl = String(body.server_url || "").trim().replace(/\/+$/, "");
-        const pairCode = String(body.pair_code || "").trim();
-        if (!SERVER_URL_RE.test(serverUrl) || !PAIR_CODE_RE.test(pairCode)) {
-          return sendCorsJson(res, 400, { error: "Invalid server_url or pair_code format" });
-        }
-        state = await pairWithServer(serverUrl, pairCode, port, stateFile);
-        return sendCorsJson(res, 200, {
-          ok: true,
-          paired: true,
-          device_id: state.deviceId,
-          member_id: state.memberId,
-          action: state.action,
-        });
-      } catch (err) {
-        return sendCorsJson(res, 400, { error: err.message });
-      }
-    }
-
-    const targetHost = req.headers.host || reqUrl;
-    if (isProtectedAiEndpoint(targetHost) && state?.action === "BLOCK") {
-      res.writeHead(429, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(HARDCODED_BLOCKED_TEXT.split("\r\n\r\n")[1]);
-      return;
-    }
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        gate: "gfs-agent",
-        action: state?.action || "ALLOW",
-        quota_percent: state?.quotaPercent || 0,
-      })
-    );
-  });
-
-  proxyServer.on("connect", (req, clientSocket, head) => {
-    if (isProtectedAiEndpoint(req.url) && state?.action === "BLOCK") {
-      clientSocket.end(HARDCODED_BLOCKED_TEXT);
-      return;
-    }
-    const [host, portStr] = String(req.url || "").split(":");
-    const targetPort = Number(portStr) || 443;
-    const upstream = net.connect(targetPort, host, () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head && head.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    upstream.on("error", () => clientSocket.destroy());
-    clientSocket.on("error", () => upstream.destroy());
-  });
-
-  await new Promise((resolve) => proxyServer.listen(port, "127.0.0.1", resolve));
-  console.log(`[gfs-agent] Listening on http://127.0.0.1:${port} (paired=${Boolean(state?.deviceId)})`);
+  console.log(
+    `[gfs-agent] v${AGENT_VERSION} zero-port guard running (registered=${Boolean(state?.deviceId)}, deviceId=${state?.deviceId || "pending"})`
+  );
 
   const intervalSec = state?.heartbeatSec || 30;
-  const timer = setInterval(() => {
-    state = loadState(stateFile);
-    if (state && state.deviceId) {
-      void doHeartbeat(state, stateFile, antigravityActive).catch(() => {});
+  const timer = setInterval(async () => {
+    try {
+      state = await ensureAutoRegistered(opts, stateFile);
+      if (state && state.deviceId) {
+        await doHeartbeat(state, stateFile, antigravityActive);
+      }
+    } catch {
+      // retry next tick silently
     }
   }, intervalSec * 1000);
-  timer.unref();
 
   let shuttingDown = false;
   const gracefulExit = async () => {
@@ -552,8 +681,7 @@ async function cmdRun(opts, stateFile) {
         client_version: AGENT_VERSION,
       }).catch(() => {});
     }
-    proxyServer.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1000).unref();
+    process.exit(0);
   };
   process.once("SIGINT", () => void gracefulExit());
   process.once("SIGTERM", () => void gracefulExit());
@@ -561,7 +689,7 @@ async function cmdRun(opts, stateFile) {
 
 async function cmdUninstall(stateFile) {
   const state = loadState(stateFile);
-  if (!state) {
+  if (!state || !state.deviceId) {
     console.log("[gfs-agent] No local state found.");
     return;
   }
@@ -572,32 +700,21 @@ async function cmdUninstall(stateFile) {
   console.log("[gfs-agent] Local state removed.");
 }
 
-async function main() {
-  const { cmd, opts } = parseArgs(process.argv);
-  const stateFile = getStatePath(opts);
-  if (cmd === "init") return cmdInit(opts, stateFile);
-  if (cmd === "run") return cmdRun(opts, stateFile);
-  if (cmd === "report") return cmdReport(opts, stateFile);
-  if (cmd === "hook-pre") return cmdHookPre(stateFile);
-  if (cmd === "hook-stop") return cmdHookStop(stateFile);
-  if (cmd === "uninstall") return cmdUninstall(stateFile);
-  if (cmd === "status") {
-    const state = loadState(stateFile);
-    if (!state) {
-      console.log("[gfs-agent] Not paired yet.");
-      return;
-    }
+async function cmdStatus(opts, stateFile) {
+  let state = loadState(stateFile);
+  try {
+    state = (await ensureAutoRegistered(opts, stateFile)) || state;
+  } catch (e) {
+    console.error("[gfs-agent] Auto-register check:", e.message);
+  }
+  const cfg = loadConfig(stateFile);
+  if (!state || !state.deviceId) {
     console.log(
       JSON.stringify(
         {
           version: AGENT_VERSION,
-          serverUrl: state.serverUrl,
-          deviceId: state.deviceId,
-          seq: state.seq,
-          action: state.action,
-          quotaPercent: state.quotaPercent,
-          remainingTokens: state.remainingTokens,
-          proxyPort: state.proxyPort,
+          registered: false,
+          serverUrl: cfg.serverUrl || normalizeServerUrl(process.env.GFS_SERVER_URL),
           pluginIntact: isPluginIntact(),
         },
         null,
@@ -606,6 +723,38 @@ async function main() {
     );
     return;
   }
+  console.log(
+    JSON.stringify(
+      {
+        version: AGENT_VERSION,
+        registered: true,
+        serverUrl: state.serverUrl,
+        accountUidPrefix: state.accountUid.slice(0, 12),
+        deviceId: state.deviceId,
+        memberId: state.memberId,
+        seq: state.seq,
+        action: state.action,
+        quotaPercent: state.quotaPercent,
+        remainingTokens: state.remainingTokens,
+        pluginIntact: isPluginIntact(),
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function main() {
+  const { cmd, opts, positional } = parseArgs(process.argv);
+  const stateFile = getStatePath(opts);
+  if (cmd === "set-server") return cmdSetServer(opts, positional, stateFile);
+  if (cmd === "init") return cmdInit(opts, stateFile);
+  if (cmd === "run") return cmdRun(opts, stateFile);
+  if (cmd === "report") return cmdReport(opts, stateFile);
+  if (cmd === "hook-pre") return cmdHookPre(opts, stateFile);
+  if (cmd === "hook-stop") return cmdHookStop(opts, stateFile);
+  if (cmd === "uninstall") return cmdUninstall(stateFile);
+  if (cmd === "status") return cmdStatus(opts, stateFile);
   console.error(`Unknown command: ${cmd}`);
   process.exit(1);
 }

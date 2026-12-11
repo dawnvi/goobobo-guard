@@ -1,6 +1,6 @@
 {
   "name": "family-share-guard",
   "displayName": "FamilyShare Guard",
-  "version": "1.1.0",
-  "description": "Zero-privacy Antigravity family quota guard. Reports strictly numeric token deltas and enforces member-approved ALLOW/BLOCK state."
+  "version": "1.2.0",
+  "description": "Zero-privacy Antigravity family quota guard. Auto-claims seat via local account_uid hash and merges multi-device token usage."
 }

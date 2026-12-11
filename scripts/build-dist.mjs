@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Deterministic installer builder for goobobo-guard.
- * Embeds agent/gfs-agent.mjs + plugin/* into standalone one-click installers in dist/
+ * Deterministic installer builder for goobobo-guard (v1.2.0).
+ * Embeds agent/gfs-agent.mjs + plugin/* into standalone installers in dist/
  * and generates SHA256SUMS.txt.
  */
 import crypto from "node:crypto";
@@ -29,7 +29,7 @@ function buildPosixInstaller(isMac) {
     "#!/usr/bin/env bash",
     "set -euo pipefail",
     "",
-    'echo "[GooBobo Guard] 正在安装零隐私 Antigravity 守护插件..."',
+    'echo "[GooBobo Guard v1.2.0] 正在安装零隐私 Antigravity 守护插件..."',
     'if ! command -v node >/dev/null 2>&1; then',
     '  echo "[GooBobo Guard] 未检测到 Node.js，请先安装 Node.js >= 18 后重试。"; exit 1',
     "fi",
@@ -42,6 +42,17 @@ function buildPosixInstaller(isMac) {
     `node -e 'const fs=require("fs");fs.writeFileSync(process.argv[1],Buffer.from("${agentB64}","base64"),{mode:0o600})' "$AGENT_DIR/gfs-agent.mjs"`,
     `node -e 'const fs=require("fs");fs.writeFileSync(process.argv[1],Buffer.from("${pluginJsonB64}","base64"),{mode:0o644})' "$PLUGIN_DIR/plugin.json"`,
     `node -e 'const fs=require("fs");fs.writeFileSync(process.argv[1],Buffer.from("${hooksJsonB64}","base64"),{mode:0o644})' "$PLUGIN_DIR/hooks.json"`,
+    "",
+    'SERVER_ARG="${GFS_SERVER_URL:-}"',
+    'if [ "${1:-}" = "--server" ] && [ -n "${2:-}" ]; then',
+    '  SERVER_ARG="$2"',
+    'elif [ -n "${1:-}" ] && [[ "${1:-}" != --* ]]; then',
+    '  SERVER_ARG="$1"',
+    "fi",
+    'if [ -n "$SERVER_ARG" ]; then',
+    '  node "$AGENT_DIR/gfs-agent.mjs" set-server "$SERVER_ARG"',
+    "fi",
+    'node "$AGENT_DIR/gfs-agent.mjs" init >/dev/null 2>&1 || true',
     "",
   ];
 
@@ -64,7 +75,7 @@ function buildPosixInstaller(isMac) {
       "EOF",
       'launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true',
       'launchctl load -w "$PLIST_PATH"',
-      'echo "[GooBobo Guard] 安装完成并已在后台启动！请回到网页点击一次「一键绑定车位」。"'
+      'echo "[GooBobo Guard] 安装完成并已在后台启动！打开 Antigravity 即可自动识别登录邮箱并认领车位，多台设备额度自动合并。"'
     );
   } else {
     lines.push(
@@ -88,7 +99,7 @@ function buildPosixInstaller(isMac) {
       "else",
       '  nohup node "$AGENT_DIR/gfs-agent.mjs" run > "$AGENT_DIR/guard.log" 2>&1 &',
       "fi",
-      'echo "[GooBobo Guard] 安装完成并已在后台启动！请回到网页点击一次「一键绑定车位」。"'
+      'echo "[GooBobo Guard] 安装完成并已在后台启动！打开 Antigravity 即可自动识别登录邮箱并认领车位，多台设备额度自动合并。"'
     );
   }
   return lines.join("\n") + "\n";
@@ -99,7 +110,7 @@ function buildWinInstaller() {
     [
       "@echo off",
       "setlocal",
-      "echo [GooBobo Guard] Installing zero-privacy Antigravity Guard...",
+      "echo [GooBobo Guard v1.2.0] Installing zero-privacy Antigravity Guard...",
       'set "AGENT_DIR=%USERPROFILE%\\.gfs-agent"',
       'set "PLUGIN_DIR=%USERPROFILE%\\.gemini\\config\\plugins\\family-share-guard"',
       'if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"',
@@ -107,10 +118,14 @@ function buildWinInstaller() {
       `powershell -NoProfile -Command "[IO.File]::WriteAllBytes('%AGENT_DIR%\\gfs-agent.mjs', [Convert]::FromBase64String('${agentB64}'))"`,
       `powershell -NoProfile -Command "[IO.File]::WriteAllBytes('%PLUGIN_DIR%\\plugin.json', [Convert]::FromBase64String('${pluginJsonB64}'))"`,
       `powershell -NoProfile -Command "[IO.File]::WriteAllBytes('%PLUGIN_DIR%\\hooks.json', [Convert]::FromBase64String('${winHooksB64}'))"`,
+      'set "SERVER_ARG=%~1"',
+      'if "%SERVER_ARG%"=="" set "SERVER_ARG=%GFS_SERVER_URL%"',
+      'if not "%SERVER_ARG%"=="" node "%AGENT_DIR%\\gfs-agent.mjs" set-server "%SERVER_ARG%"',
+      'node "%AGENT_DIR%\\gfs-agent.mjs" init >nul 2>nul',
       'set "VBS_FILE=%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\FamilyShareGuard.vbs"',
       `echo CreateObject("Wscript.Shell").Run "node """ ^& "%AGENT_DIR%\\gfs-agent.mjs" ^& """ run", 0, False > "%VBS_FILE%"`,
       'wscript.exe "%VBS_FILE%"',
-      "echo [GooBobo Guard] Installed and running in background! Return to the website to finish pairing.",
+      "echo [GooBobo Guard] Installed! Open Antigravity and your seat will be auto-claimed across devices.",
       "pause",
     ].join("\r\n") + "\r\n"
   );
